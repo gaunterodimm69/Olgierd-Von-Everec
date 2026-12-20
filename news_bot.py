@@ -1,4 +1,3 @@
-
 import os
 import re
 import json
@@ -67,7 +66,7 @@ CREDIBLE_DOMAINS = [
 MAX_AGE_HOURS = 24     # never look further back than 24h
 DEFAULT_WINDOW = 12    # if nothing was ever posted, look back 12h
 FALLBACK_HOURS = 48    # quiet period (weekend): if nothing new, look back this far
-PING_EVERYONE = False  # set True to add @everyone on top of each post
+PING_EVERYONE = True   # adds @everyone on top of each post (set False to turn off)
 
 SEEN_FILE = "seen_news.json"
 DISCORD_LIMIT = 2000
@@ -248,7 +247,10 @@ def post_to_discord(body, links, state, now, slot_key, seen_links=()):
     """Send to Discord. On success save state right away so a crash can't cause duplicates."""
     res = requests.post(
         WEBHOOK_URL,
-        json={"content": build_message(body, links)},
+        json={
+            "content": build_message(body, links),
+            "allowed_mentions": {"parse": ["everyone"]},  # lets @everyone actually ping
+        },
         timeout=30,
     )
     if res.status_code in (200, 204):
