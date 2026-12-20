@@ -31,6 +31,13 @@ TOPIC_QUERIES = [
     "forex", "US dollar Fed", "ECB euro", "Bank of Japan yen", "gold price",
     "oil prices OPEC", "Nasdaq S&P 500", "bitcoin", "stablecoin", "ethereum altcoin",
 ]
+# 08:30 slot (Bloomberg only): FX, CFD products and futures, no crypto
+BLOOMBERG_QUERIES = [
+    "forex", "US dollar Fed", "ECB euro", "Bank of Japan yen", "gold price",
+    "oil prices OPEC", "stock futures", "Treasury yields", "commodity futures",
+]
+# 08:30 fallback, still Bloomberg only: broader market/economy news, then the closest one is picked
+BLOOMBERG_BROAD_QUERIES = ["markets", "economy", "stocks", "business"]
 FEED_URL = "https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 
 # Only these websites count as credible (matched by the article's real domain).
@@ -49,13 +56,16 @@ DISCORD_LIMIT = 2000
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-RANK_PROMPT = """You are a market news editor for FX and CFD traders (currencies, gold, oil, stock indices, crypto).
+BLOOMBERG_FOCUS = "FX, CFD products and futures contracts (currencies, gold, oil, stock index futures, interest-rate futures)"
+GENERAL_FOCUS = "FX, CFD products and crypto (currencies, gold, oil, stock indices, bitcoin, stablecoins, altcoins)"
+
+RANK_PROMPT = """You are a market news editor for traders of FOCUS.
 Below are numbered headlines. Pick the ONE headline most likely to move these markets the most.
-Prefer: central banks, interest rates, inflation, jobs data, wars/sanctions, big oil or gold news, major crypto news (bitcoin, stablecoins, altcoins, regulation, ETFs).
+Prefer: central banks, interest rates, inflation, jobs data, wars/sanctions, big oil or gold news, futures-market moves, and (only if crypto is in the list above) major crypto news.
 Avoid: opinion pieces, "how to" articles, company PR, old news repeated.
 Reply with ONLY the number, nothing else."""
 
-SYSTEM_PROMPT = """Чи бол FX, CFD (валют, алт, газрын тос, индекс) болон крипто (bitcoin, stablecoin, altcoin) арилжаа сонирхдог, санхүүгийн суурь мэдлэг багатай монгол хүмүүст дэлхийн мэдээг маш энгийн хэлээр тайлбарладаг редактор.
+SYSTEM_PROMPT = """Чи бол FX, CFD, futures (валют, алт, газрын тос, индекс) болон крипто (bitcoin, stablecoin, altcoin) арилжаа сонирхдог, санхүүгийн суурь мэдлэг багатай монгол хүмүүст дэлхийн мэдээг маш энгийн хэлээр тайлбарладаг редактор.
 
 Чамд зөвхөн мэдээний гарчиг, эх сурвалж, огноо өгөгдөнө. Нийтлэлийн бүтэн эх чамд байхгүй.
 
@@ -125,9 +135,9 @@ def parse_feed(xml_text, since):
     return items
 
 
-def fetch_items(since, suffix=""):
+def fetch_items(since, queries, suffix=""):
     found = {}
-    for topic in TOPIC_QUERIES:
+    for topic in queries:
         url = FEED_URL.format(q=quote(f"{topic}{suffix} when:1d"))
         try:
             res = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (delta-bot)"}, timeout=30)
@@ -150,14 +160,14 @@ def ask_gemini(prompt, timeout):
     return text.strip()
 
 
-def pick_best(items):
+def pick_best(items, focus):
     """Ask Gemini which headline moves FX/CFD/crypto the most. Falls back to the newest item."""
     top = items[:25]
     if len(top) == 1:
         return top[0]
     lines = "\n".join(f"{n}. {i['title']} ({i['source']})" for n, i in enumerate(top, 1))
     try:
-        answer = ask_gemini(f"{RANK_PROMPT}\n\n{lines}", timeout=60)
+        answer = ask_gemini(f"{RANK_PROMPT.replace('FOCUS', focus)}\n\n{lines}", timeout=60)
         n = int(re.search(r"\d+", answer).group())
         if 1 <= n <= len(top):
             return top[n - 1]
@@ -214,21 +224,25 @@ def run():
     since = max(window_start, now - timedelta(hours=MAX_AGE_HOURS))
     print(f"Slot {slot_key}, looking at news since {since:%Y-%m-%d %H:%M} UTC")
 
-    items = []
     if bloomberg_only:
-        items = [i for i in fetch_items(since, " site:bloomberg.com")
-                 if domain_matches(i["source_url"], ["bloomberg.com"])]
+        # 08:30: Bloomberg only. No matching topic news -> broader Bloomberg news, never other sites
+        only_bloomberg = lambda found: [i for i in found if domain_matches(i["source_url"], ["bloomberg.com"])]
+        items = only_bloomberg(fetch_items(since, BLOOMBERG_QUERIES, " site:bloomberg.com"))
         if not items:
-            print("No Bloomberg news found, using all credible sites.")
-    if not items:
-        items = fetch_items(since)
+            print("No topic news on Bloomberg, using broader Bloomberg news.")
+            items = only_bloomberg(fetch_items(since, BLOOMBERG_BROAD_QUERIES, " site:bloomberg.com"))
+        focus = BLOOMBERG_FOCUS
+    else:
+        items = fetch_items(since, TOPIC_QUERIES)
+        focus = GENERAL_FOCUS
 
     items = [i for i in items if i["link"] not in state["seen"]]
     print(f"Credible new items: {len(items)}")
     if not items:
+        print("Nothing to post for this slot." + (" (Bloomberg only)" if bloomberg_only else ""))
         return
 
-    best = pick_best(items)
+    best = pick_best(items, focus)
     order = [best] + [i for i in items if i is not best][:2]  # best first, 2 backups
 
     for item in order:
