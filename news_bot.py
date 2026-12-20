@@ -21,7 +21,7 @@ UB_TZ = timezone(timedelta(hours=8))  # Ulaanbaatar, no daylight saving
 
 # Every day: 08:30 (Bloomberg only), 12:00 and 17:00 (all credible sources), Ulaanbaatar time.
 # Only on FORECAST_DATE: one extra US-opening forecast at 22:00.
-FORECAST_DATE = "2026-12-20"
+FORECAST_DATE = "2026-12-21"  # Monday: US stocks open 22:30 UB
 FORECAST_WINDOW = 8  # hours of news the forecast looks at
 
 
@@ -66,6 +66,7 @@ CREDIBLE_DOMAINS = [
 
 MAX_AGE_HOURS = 24     # never look further back than 24h
 DEFAULT_WINDOW = 12    # if nothing was ever posted, look back 12h
+FALLBACK_HOURS = 48    # quiet period (weekend): if nothing new, look back this far
 PING_EVERYONE = False  # set True to add @everyone on top of each post
 
 SEEN_FILE = "seen_news.json"
@@ -111,7 +112,7 @@ FORECAST_PROMPT = """Чи бол АНУ-ын хөрөнгийн зах зээл 
 2. Зөвхөн гарчигт байгаа баримтыг ашигла. Тоо, нэр, хувь, шалтгаан ЗОХИОХГҮЙ. Гарчигт байхгүй зүйлийг бүү дурд.
 3. Хүлээлтийг "магадлалтай", "анхаарал татаж болзошгүй", "хүлээгдэж байна" гэх мэт болгоомжтой үгээр бич. Баттай таамаглал бүү өг.
 4. "Авах/зарах" гэж ЗӨВЛӨХГҮЙ. Хөрөнгө оруулалтын зөвлөгөө БИШ.
-5. Гарчгууд санхүүгийн зах зээлтэй холбоогүй бол зөвхөн SKIP гэж хариул.
+5. Зөвхөн БҮХ гарчгууд санхүүгийн зах зээлтэй огт холбоогүй бол SKIP гэж хариул. Гарчиг цөөн байвал байгаа гарчгаараа товч бичиж, мэдээ хязгаарлагдмал байгааг дурд.
 6. Линк, @everyone БИЧИХГҮЙ. Нийт 1400 тэмдэгтээс хэтрүүлэхгүй.
 7. Загвар:
 
@@ -176,10 +177,10 @@ def parse_feed(xml_text, since):
     return items
 
 
-def fetch_items(since, queries, suffix=""):
+def fetch_items(since, queries, suffix="", days=1):
     found = {}
     for topic in queries:
-        url = FEED_URL.format(q=quote(f"{topic}{suffix} when:1d"))
+        url = FEED_URL.format(q=quote(f"{topic}{suffix} when:{days}d"))
         try:
             res = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (delta-bot)"}, timeout=30)
             res.raise_for_status()
@@ -263,8 +264,14 @@ def post_to_discord(body, links, state, now, slot_key, seen_links=()):
 def run_forecast(state, now, slot_key):
     """22:00 slot: one US-opening forecast built from several credible headlines."""
     since = now - timedelta(hours=FORECAST_WINDOW)
-    items = fetch_items(since, FORECAST_QUERIES)[:8]
+    items = fetch_items(since, FORECAST_QUERIES)
+    if len(items) < 4:  # quiet period: look at the last 24h instead
+        print(f"Only {len(items)} items in {FORECAST_WINDOW}h, widening to 24h.")
+        items = fetch_items(now - timedelta(hours=24), FORECAST_QUERIES)
+    items = items[:8]
     print(f"Forecast: {len(items)} credible items")
+    for i in items:
+        print(f"  - {i['title']} ({i['source']})")
     if not items:
         print("No credible news for the forecast.")
         return
@@ -277,7 +284,7 @@ def run_forecast(state, now, slot_key):
         print(f"Forecast failed: {e}")
         return
     if body.upper().startswith("SKIP"):
-        print("Forecast skipped: not finance news.")
+        print(f"Forecast skipped by Gemini. Reply was: {body[:200]}")
         return
     links = [i["link"] for i in items[:3]]  # top 3 sources
     try:
@@ -314,19 +321,26 @@ def run():
     since = max(window_start, now - timedelta(hours=MAX_AGE_HOURS))
     print(f"Slot {slot_key}, looking at news since {since:%Y-%m-%d %H:%M} UTC")
 
-    if mode == "bloomberg":
-        # 08:30: Bloomberg only. No matching topic news -> broader Bloomberg news, never other sites
-        only_bloomberg = lambda found: [i for i in found if domain_matches(i["source_url"], ["bloomberg.com"])]
-        items = only_bloomberg(fetch_items(since, BLOOMBERG_QUERIES, " site:bloomberg.com"))
-        if not items:
-            print("No topic news on Bloomberg, using broader Bloomberg news.")
-            items = only_bloomberg(fetch_items(since, BLOOMBERG_BROAD_QUERIES, " site:bloomberg.com"))
-        focus = BLOOMBERG_FOCUS
-    else:
-        items = fetch_items(since, TOPIC_QUERIES)
-        focus = GENERAL_FOCUS
+    focus = BLOOMBERG_FOCUS if mode == "bloomberg" else GENERAL_FOCUS
 
-    items = [i for i in items if i["link"] not in state["seen"]]
+    def collect(since, days):
+        if mode == "bloomberg":
+            # 08:30: Bloomberg only. No matching topic news -> broader Bloomberg news, never other sites
+            only_bloomberg = lambda found: [i for i in found if domain_matches(i["source_url"], ["bloomberg.com"])]
+            found = only_bloomberg(fetch_items(since, BLOOMBERG_QUERIES, " site:bloomberg.com", days))
+            if not found:
+                print("No topic news on Bloomberg, using broader Bloomberg news.")
+                found = only_bloomberg(fetch_items(since, BLOOMBERG_BROAD_QUERIES, " site:bloomberg.com", days))
+        else:
+            found = fetch_items(since, TOPIC_QUERIES, "", days)
+        return [i for i in found if i["link"] not in state["seen"]]
+
+    items = collect(since, 1)
+    if not items:
+        # Quiet period (e.g. weekend): widen the window instead of posting nothing
+        wide_since = now - timedelta(hours=FALLBACK_HOURS)
+        print(f"Nothing new, widening the window to {FALLBACK_HOURS}h.")
+        items = collect(wide_since, max(1, FALLBACK_HOURS // 24))
     print(f"Credible new items: {len(items)}")
     if not items:
         print("Nothing to post for this slot." + (" (Bloomberg only)" if mode == "bloomberg" else ""))
