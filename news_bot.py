@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -5,7 +6,7 @@ import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from google import genai
 
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
@@ -17,17 +18,26 @@ GENERATION_CONFIG = {
 }
 
 # One Google News RSS search per firm (Google News is the simplest source: no key, one format)
-FIRMS = ["JPMorgan", "Citibank", "BlackRock", "Citadel"]
+FIRMS = ["JPMorgan", "Citibank", "BlackRock", "Citadel Securities"]
 FEED_URL = "https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 
-# The headline must mention one of these (Citi / JP Morgan are common short forms)
-FIRM_REGEX = re.compile(r"\b(JPMorgan|JP Morgan|Citigroup|Citibank|Citi|BlackRock|Citadel)\b", re.I)
+# The headline (or publisher) must mention one of these. Plain "Citadel" is NOT used:
+# it matches The Citadel military college sports teams. "Citi" skips Citi Field / Citi Open.
+FIRM_REGEX = re.compile(
+    r"\b(JPMorgan|JP Morgan|Citigroup|Citibank|Citi(?! Field| Open| Bike)|BlackRock|Citadel Securities|Citadel LLC|Ken Griffin)\b",
+    re.I,
+)
 
-# Only these publishers count as credible. A firm's own site (source name contains
-# the firm name, e.g. "BlackRock") also counts: that covers their own announcements.
-CREDIBLE_SOURCES = [
-    "reuters", "bloomberg", "cnbc", "wall street journal", "financial times",
-    "associated press", "barron", "marketwatch", "the block", "coindesk",
+# Only these websites count as credible (matched by the article's real domain).
+CREDIBLE_DOMAINS = [
+    "reuters.com", "bloomberg.com", "cnbc.com", "wsj.com", "ft.com",
+    "apnews.com", "barrons.com", "marketwatch.com",
+    "theblock.co", "coindesk.com", "cointelegraph.com",
+]
+# The firms' own websites: their own announcements always pass (no firm name needed in the headline).
+OWN_DOMAINS = [
+    "jpmorganchase.com", "jpmorgan.com", "citigroup.com", "citi.com",
+    "blackrock.com", "citadelsecurities.com",
 ]
 
 MAX_POSTS = 3          # at most 3 posts ...
@@ -49,8 +59,9 @@ SYSTEM_PROMPT = """Чи бол арилжаа хийж үзээгүй, санх�
 2. Зөвхөн гарчигт байгаа баримтыг ашигла. Тоо, нэр, дүн, шалтгаан ЗОХИОХГҮЙ. Гарчигт байхгүй зүйлийг "тодорхойгүй" гэж үз.
 3. Гол нэр томьёог (жишээ нь токенжуулалт, ETF, хедж сан) нэг өгүүлбэрээр энгийн тайлбарла.
 4. Үнэ өснө/буурна гэж таамаглахгүй, "авах/зарах" гэж зөвлөхгүй.
-5. Линк БИЧИХГҮЙ. @everyone БИЧИХГҮЙ. Нийт 1200 тэмдэгтээс хэтрүүлэхгүй.
-6. Доорх загварыг яг баримтал:
+5. Хэрэв гарчиг санхүү, бизнес, крипто, зах зээлтэй холбоогүй (жишээ нь спорт) бол зөвхөн SKIP гэж хариул, өөр юу ч бүү бич.
+6. Линк БИЧИХГҮЙ. @everyone БИЧИХГҮЙ. Нийт 1200 тэмдэгтээс хэтрүүлэхгүй.
+7. Доорх загварыг яг баримтал:
 
 <Эможи> *<Товч гарчиг>*
 
@@ -74,11 +85,10 @@ def save_state(state):
         json.dump(state, f)
 
 
-def is_credible(source, title):
-    s = source.lower()
-    if any(name in s for name in CREDIBLE_SOURCES):
-        return True
-    return bool(FIRM_REGEX.search(source))  # the firm's own site
+def domain_matches(url, domains):
+    """True if the url's host is one of the domains or a subdomain (www.reuters.com -> reuters.com)."""
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in domains)
 
 
 def parse_feed(xml_text, now):
@@ -88,7 +98,9 @@ def parse_feed(xml_text, now):
     for it in root.iter("item"):
         title = (it.findtext("title") or "").strip()
         link = (it.findtext("link") or "").strip()
-        source = (it.findtext("source") or "").strip()
+        source_el = it.find("source")
+        source = (source_el.text or "").strip() if source_el is not None else ""
+        source_url = source_el.get("url", "") if source_el is not None else ""
         try:
             published = parsedate_to_datetime(it.findtext("pubDate"))
         except (TypeError, ValueError):
@@ -99,10 +111,10 @@ def parse_feed(xml_text, now):
             title = title[: -len(" - " + source)]
         if now - published > timedelta(hours=MAX_AGE_HOURS):
             continue
-        if not (FIRM_REGEX.search(title) or FIRM_REGEX.search(source)):
-            continue  # headline or publisher must name one of the firms
-        if not is_credible(source, title):
-            continue
+        if domain_matches(source_url, OWN_DOMAINS):
+            pass  # the firm's own announcement: always allowed
+        elif not (domain_matches(source_url, CREDIBLE_DOMAINS) and FIRM_REGEX.search(title)):
+            continue  # must be a credible website AND the headline names one of the firms
         items.append({"title": title, "link": link, "source": source, "published": published})
     return items
 
@@ -110,7 +122,7 @@ def parse_feed(xml_text, now):
 def fetch_items(now):
     found = {}
     for firm in FIRMS:
-        url = FEED_URL.format(q=quote(f"{firm} when:1d"))
+        url = FEED_URL.format(q=quote(f'"{firm}" when:1d'))
         try:
             res = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (delta-bot)"}, timeout=30)
             res.raise_for_status()
@@ -142,7 +154,7 @@ def write_mongolian_post(facts: str) -> str:
 
 def build_message(body: str, link: str) -> str:
     prefix = "@everyone\n" if PING_EVERYONE else ""
-    footer = f"\n\n🔗 {link}"
+    footer = f"\n\n🔗 <{link}>"  # <> stops Discord from adding a generic "Google News" preview card
     room = DISCORD_LIMIT - len(prefix) - len(footer)
     return prefix + body[:room] + footer  # the link is never cut
 
@@ -158,7 +170,9 @@ def run():
         print(f"Limit reached: {len(recent)} posts in the last {WINDOW_HOURS}h.")
         return
 
-    items = [i for i in fetch_items(now) if i["link"] not in state["seen"]]
+    all_items = fetch_items(now)
+    items = [i for i in all_items if i["link"] not in state["seen"]]
+    print(f"Credible items found: {len(all_items)}, new: {len(items)}")
     if not items:
         print("No new credible news.")
         return
@@ -168,6 +182,11 @@ def run():
             break
         try:
             body = write_mongolian_post(facts_text(item))
+            if body.strip().upper().startswith("SKIP"):  # model says it is not finance news
+                state["seen"].append(item["link"])
+                save_state(state)
+                print(f"Not finance, skipped: {item['title']}")
+                continue
             res = requests.post(
                 WEBHOOK_URL,
                 json={"content": build_message(body, item["link"])},
