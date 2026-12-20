@@ -3,10 +3,23 @@ name: Post Bank News
 
 on:
   schedule:
-    - cron: "30 0 * * *" # 08:30 Ulaanbaatar (00:30 UTC)
-    - cron: "0 4 * * *"  # 12:00 Ulaanbaatar (04:00 UTC)
-    - cron: "0 9 * * *"  # 17:00 Ulaanbaatar (09:00 UTC)
+    # Regular posts (+ one backup each, GitHub often starts late)
+    - cron: "30 0 * * *"  # 08:30 Ulaanbaatar = 00:30 UTC
+    - cron: "50 0 * * *"
+    - cron: "0 4 * * *"   # 12:00 Ulaanbaatar = 04:00 UTC
+    - cron: "20 4 * * *"
+    # 17:00 Ulaanbaatar = 09:00 UTC
+    - cron: "0 9 * * *"
+    - cron: "20 9 * * *"
+    # One-time US-opening forecast: 22:00 Ulaanbaatar = 14:00 UTC, only on 20 Dec (+ one backup)
+    - cron: "0 14 20 12 *"
+    - cron: "15 14 20 12 *"
   workflow_dispatch: # lets you click "Run workflow" to test
+
+# Runs go one after another, so two runs never push seen_news.json at the same time
+concurrency:
+  group: news-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:

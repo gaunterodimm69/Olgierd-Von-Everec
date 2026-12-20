@@ -19,12 +19,23 @@ GENERATION_CONFIG = {
 
 UB_TZ = timezone(timedelta(hours=8))  # Ulaanbaatar, no daylight saving
 
-# Daily slots in Ulaanbaatar time: (time, name, Bloomberg only?)
-SLOTS = [
-    (time(8, 30), "0830", True),
-    (time(12, 0), "1200", False),
-    (time(17, 0), "1700", False),
-]
+# Every day: 08:30 (Bloomberg only), 12:00 and 17:00 (all credible sources), Ulaanbaatar time.
+# Only on FORECAST_DATE: one extra US-opening forecast at 22:00.
+FORECAST_DATE = "2026-12-20"
+FORECAST_WINDOW = 8  # hours of news the forecast looks at
+
+
+def slots_for_today(now_ub):
+    """Today's schedule in Ulaanbaatar time: list of (time, name, mode)."""
+    slots = [
+        (time(8, 30), "0830", "bloomberg"),
+        (time(12, 0), "1200", "general"),
+        (time(17, 0), "1700", "general"),
+    ]
+    if now_ub.date().isoformat() == FORECAST_DATE:
+        slots.append((time(22, 0), "2200", "forecast"))
+    return slots
+
 
 # Google News RSS searches: FX, CFD products (gold, oil, indices) and crypto
 TOPIC_QUERIES = [
@@ -38,6 +49,12 @@ BLOOMBERG_QUERIES = [
 ]
 # 08:30 fallback, still Bloomberg only: broader market/economy news, then the closest one is picked
 BLOOMBERG_BROAD_QUERIES = ["markets", "economy", "stocks", "business"]
+# Forecast: what moves the US open (futures, premarket, yields, data)
+FORECAST_QUERIES = [
+    "stock futures", "premarket stocks", "Wall Street open", "Dow S&P Nasdaq futures",
+    "Treasury yields", "US dollar Fed", "oil prices OPEC", "gold price", "bitcoin",
+    "US economic data today",
+]
 FEED_URL = "https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 
 # Only these websites count as credible (matched by the article's real domain).
@@ -84,6 +101,30 @@ SYSTEM_PROMPT = """Чи бол FX, CFD, futures (валют, алт, газры�
 
 Юу гэсэн үг вэ:
 <2-3 өгүүлбэр: энэ мэдээ FX/CFD болон крипто арилжаачдад ямар зах зээлд (валют, алт, газрын тос, индекс, крипто) анхаарал татаж болохыг ерөнхийд нь, таамаглалгүйгээр>"""
+
+FORECAST_PROMPT = """Чи бол АНУ-ын хөрөнгийн зах зээл нээгдэхээс өмнө (Улаанбаатарын 22:30) монгол арилжаачдад зориулж ТОВЧ ТОЙМ + ХҮЛЭЭЛТ бичдэг редактор.
+
+Чамд зөвхөн найдвартай эх сурвалжийн (Reuters, Bloomberg, CNBC гэх мэт) сүүлийн цагийн мэдээний гарчгууд өгөгдөнө. Бүтэн эх байхгүй.
+
+Дүрэм:
+1. Байгалийн монгол хэлээр, энгийн, товч бич.
+2. Зөвхөн гарчигт байгаа баримтыг ашигла. Тоо, нэр, хувь, шалтгаан ЗОХИОХГҮЙ. Гарчигт байхгүй зүйлийг бүү дурд.
+3. Хүлээлтийг "магадлалтай", "анхаарал татаж болзошгүй", "хүлээгдэж байна" гэх мэт болгоомжтой үгээр бич. Баттай таамаглал бүү өг.
+4. "Авах/зарах" гэж ЗӨВЛӨХГҮЙ. Хөрөнгө оруулалтын зөвлөгөө БИШ.
+5. Гарчгууд санхүүгийн зах зээлтэй холбоогүй бол зөвхөн SKIP гэж хариул.
+6. Линк, @everyone БИЧИХГҮЙ. Нийт 1400 тэмдэгтээс хэтрүүлэхгүй.
+7. Загвар:
+
+🔔 *АНУ-ын зах зээл нээгдэхийн өмнөх хүлээлт*
+
+Одоогийн байдал:
+<2-3 өгүүлбэр: futures, ам.долларын ханш, өгөөж, газрын тос, алт, крипто зэрэгт гарчгуудаас юу харагдаж байгаа>
+
+Нээлтэд юу хүлээгдэж байна:
+<2-3 өгүүлбэр: ямар мэдээ/өгөгдөл нээлтэд нөлөөлж болзошгүйг, магадлалын хэллэгээр>
+
+Анхаарах зүйл:
+<1-2 өгүүлбэр: ямар нэр томьёо эсвэл эрсдэл>"""
 
 
 def load_state():
@@ -188,17 +229,62 @@ def write_mongolian_post(facts: str) -> str:
     return ask_gemini(f"{SYSTEM_PROMPT}\n\n{facts}", timeout=90)
 
 
-def build_message(body: str, link: str) -> str:
+def build_message(body: str, links) -> str:
     prefix = "@everyone\n" if PING_EVERYONE else ""
-    footer = f"\n\n🔗 <{link}>"  # <> stops Discord from adding a generic "Google News" preview card
+    # <> stops Discord from adding a generic "Google News" preview card
+    footer = "\n\n" + "\n".join(f"🔗 <{l}>" for l in links)
     room = DISCORD_LIMIT - len(prefix) - len(footer)
-    return prefix + body[:room] + footer  # the link is never cut
+    return prefix + body[:room] + footer  # the links are never cut
 
 
 def latest_due_slot(now_ub):
     """The latest slot of today whose time has already passed, or None."""
-    due = [s for s in SLOTS if now_ub.time() >= s[0]]
+    due = [s for s in slots_for_today(now_ub) if now_ub.time() >= s[0]]
     return due[-1] if due else None
+
+
+def post_to_discord(body, links, state, now, slot_key, seen_links=()):
+    """Send to Discord. On success save state right away so a crash can't cause duplicates."""
+    res = requests.post(
+        WEBHOOK_URL,
+        json={"content": build_message(body, links)},
+        timeout=30,
+    )
+    if res.status_code in (200, 204):
+        state["seen"].extend(seen_links)
+        state["posted_at"].append(now.isoformat())
+        state["slots_done"].append(slot_key)
+        save_state(state)
+        return True
+    print(f"Discord error {res.status_code}: {res.text}")
+    return False
+
+
+def run_forecast(state, now, slot_key):
+    """22:00 slot: one US-opening forecast built from several credible headlines."""
+    since = now - timedelta(hours=FORECAST_WINDOW)
+    items = fetch_items(since, FORECAST_QUERIES)[:8]
+    print(f"Forecast: {len(items)} credible items")
+    if not items:
+        print("No credible news for the forecast.")
+        return
+    lines = "\n".join(
+        f"- {i['title']} ({i['source']}, {i['published']:%H:%M} UTC)" for i in items
+    )
+    try:
+        body = ask_gemini(f"{FORECAST_PROMPT}\n\n{lines}", timeout=90)
+    except Exception as e:
+        print(f"Forecast failed: {e}")
+        return
+    if body.upper().startswith("SKIP"):
+        print("Forecast skipped: not finance news.")
+        return
+    links = [i["link"] for i in items[:3]]  # top 3 sources
+    try:
+        if post_to_discord(body, links, state, now, slot_key):
+            print("Posted forecast.")
+    except Exception as e:
+        print(f"Forecast post failed: {e}")
 
 
 def run():
@@ -208,12 +294,16 @@ def run():
 
     slot = latest_due_slot(now_ub)
     if not slot:
-        print("No slot due yet today (first slot is 08:30 Ulaanbaatar time).")
+        print("No slot due yet today (Ulaanbaatar time).")
         return
-    _, slot_name, bloomberg_only = slot
+    _, slot_name, mode = slot
     slot_key = f"{now_ub.date().isoformat()}:{slot_name}"
     if slot_key in state["slots_done"]:
         print(f"Slot {slot_key} is already done.")
+        return
+
+    if mode == "forecast":
+        run_forecast(state, now, slot_key)
         return
 
     # Window = from the last post until now (never more than 24h)
@@ -224,7 +314,7 @@ def run():
     since = max(window_start, now - timedelta(hours=MAX_AGE_HOURS))
     print(f"Slot {slot_key}, looking at news since {since:%Y-%m-%d %H:%M} UTC")
 
-    if bloomberg_only:
+    if mode == "bloomberg":
         # 08:30: Bloomberg only. No matching topic news -> broader Bloomberg news, never other sites
         only_bloomberg = lambda found: [i for i in found if domain_matches(i["source_url"], ["bloomberg.com"])]
         items = only_bloomberg(fetch_items(since, BLOOMBERG_QUERIES, " site:bloomberg.com"))
@@ -239,7 +329,7 @@ def run():
     items = [i for i in items if i["link"] not in state["seen"]]
     print(f"Credible new items: {len(items)}")
     if not items:
-        print("Nothing to post for this slot." + (" (Bloomberg only)" if bloomberg_only else ""))
+        print("Nothing to post for this slot." + (" (Bloomberg only)" if mode == "bloomberg" else ""))
         return
 
     best = pick_best(items, focus)
@@ -253,23 +343,15 @@ def run():
                 save_state(state)
                 print(f"Not finance, skipped: {item['title']}")
                 continue
-            res = requests.post(
-                WEBHOOK_URL,
-                json={"content": build_message(body, item["link"])},
-                timeout=30,
-            )
+            ok = post_to_discord(body, [item["link"]], state, now, slot_key,
+                                 seen_links=[item["link"]])
         except Exception as e:
             print(f"Skipped {item['title']}: {e}")
             continue
 
-        if res.status_code in (200, 204):
-            state["seen"].append(item["link"])
-            state["posted_at"].append(now.isoformat())
-            state["slots_done"].append(slot_key)
-            save_state(state)  # save right after the post so a crash can't cause duplicates
+        if ok:
             print(f"Posted: {item['title']}")
             return
-        print(f"Discord error {res.status_code}: {res.text}")
 
 
 if __name__ == "__main__":
