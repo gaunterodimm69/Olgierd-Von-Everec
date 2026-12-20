@@ -1,8 +1,11 @@
+
 name: Post Bank News
 
 on:
   schedule:
-    - cron: "30 * * * *" # every hour at minute 30
+    - cron: "30 0 * * *" # 08:30 Ulaanbaatar (00:30 UTC)
+    - cron: "0 4 * * *"  # 12:00 Ulaanbaatar (04:00 UTC)
+    - cron: "0 9 * * *"  # 17:00 Ulaanbaatar (09:00 UTC)
   workflow_dispatch: # lets you click "Run workflow" to test
 
 jobs:
