@@ -10,10 +10,12 @@ on:
     # 17:00 Ulaanbaatar = 09:00 UTC
     - cron: "0 9 * * *"
     - cron: "20 9 * * *"
-    # One-time US-opening forecast: 22:00 Ulaanbaatar = 14:00 UTC, only on 21 Dec (+ one backup)
-    - cron: "0 14 21 12 *"
-    - cron: "15 14 21 12 *"
   workflow_dispatch: # lets you click "Run workflow" to test
+    inputs:
+      dry_run:
+        description: "Test only: print the post in the log, send nothing"
+        type: boolean
+        default: false
 
 # Runs go one after another, so two runs never push seen_news.json at the same time
 concurrency:
@@ -39,6 +41,7 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: python news_bot.py
 
       - name: Save seen_news.json
